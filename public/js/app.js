@@ -2091,6 +2091,14 @@ function handleCommand(text, { quiet = false, cmd: given } = {}) {
       break;
     }
     case 'setName': d.patient.name = cmd.name; reply = `Name: ${cmd.name}`; break;
+    case 'removeFinding': {
+      // "remove pulse": take that vital off the record, to say it again
+      const key = cmd.label.toLowerCase();
+      const before = d.findings.length;
+      d.findings = d.findings.filter((f) => !String(f).toLowerCase().startsWith(key));
+      reply = d.findings.length < before ? `Removed ${cmd.label}` : `No ${cmd.label} reading to remove`;
+      break;
+    }
     case 'removeMed': { const m = removeItem('medications', cmd.index); d.focusMed = null; reply = `Removed ${m.drug}`; break; }
     default: {
       // Not a fixed command: read it like dictation ("BP 120 by 80", "temperature 101",

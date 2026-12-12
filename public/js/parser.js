@@ -23,6 +23,32 @@ const EN_UNITS = {
 };
 const EN_TENS = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
 const EN_WORDS = [...Object.keys(EN_UNITS), ...Object.keys(EN_TENS), 'hundred', 'thousand'].join('|');
+const EN_WORDS_FOR_BP = EN_WORDS;
+const EN_UNITS_FOR_BP = EN_UNITS;
+const DIGIT_NAMES = 'zero|one|two|three|four|five|six|seven|eight|nine';
+// ---------- vitals as speech recognition writes them ----------
+// Words between a vital and its value: "BP is 130 by 80", "BP: 130/80", "change pulse to 88", "BP should be 120 by 80".
+const VITAL_LINK = '(?:\\s*(?:[:=-]|\\b(?:is|was|of|to|now|should be|reading|at)\\b))*\\s*';
+// Between the two BP numbers: "by", "over", "/", and as Chrome writes them: "upon", "on", "slash", "x", "-", Hindi "bata".
+const BP_SEP = '(?:\\/|-|\\b(?:by|over|upon|on|slash|x|bata|batta|bar|bye|buy|bi|bai|baay)\\b)';
+const BP_AT = `\\bbp${VITAL_LINK}`;
+const TEEN_WORDS = 'ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen';
+// Before number words become digits: "B P", "b.p.", "bipi" are BP; "BP one ten by seventy" is 110/70 (not 11);
+// "BP 130 by eight zero" is 130/80 (not 8).
+function bpWords(t) {
+  t = t.replace(new RegExp(`\\b(?:b\\s*\\.\\s*p\\b\\.?|b\\s+p\\b|bipi|bee\\s?pee|bi\\s?pee)(?=[\\s:=-]*(?:(?:is|was|of|reading)\\s+)?(?:\\d|(?:${EN_WORDS_FOR_BP})\\b))`, 'gi'), 'BP');
+  t = t.replace(new RegExp(`(${BP_AT})(one|two)[\\s-]+(${TEEN_WORDS})\\b`, 'gi'), (m, lead, a, b) => `${lead}${EN_UNITS_FOR_BP[a.toLowerCase()] * 100 + EN_UNITS_FOR_BP[b.toLowerCase()]}`);
+  return t.replace(new RegExp(`(${BP_AT}\\d{2,3}\\s*${BP_SEP}\\s*)(${DIGIT_NAMES})[\\s-]+(${DIGIT_NAMES})\\b(?![\\s-]+(?:${DIGIT_NAMES})\\b)`, 'gi'),
+    (m, lead, a, b) => `${lead}${EN_UNITS_FOR_BP[a.toLowerCase()]}${EN_UNITS_FOR_BP[b.toLowerCase()]}`);
+}
+// After: Chrome writes "one thirty" as a time ("BP 1:30 by 80") or apart ("BP 1 30 by 80"); Hindi "एक सौ तीस"
+// comes back "ek 130" and Telugu "నూట ముప్పై" (a hundred and thirty) "nuta 30". All are 130.
+function bpDigits(t) {
+  t = t.replace(/\bnuta\s+(\d{1,2})\b/gi, (m, n) => String(100 + Number(n)));
+  t = t.replace(new RegExp(`(${BP_AT})(?:ek|one|a)\\s+(\\d{3})\\b`, 'gi'), '$1$2');
+  return t.replace(new RegExp(`(${BP_AT})([12])\\s*[:.\\s]\\s*(\\d{2})(?=\\s*${BP_SEP}\\s*\\d|\\s+\\d{2,3}\\b)`, 'gi'), '$1$2$3');
+}
+
 const EN_NUMBER_RE = new RegExp(`\\b(?:${EN_WORDS})(?:(?:\\s+|-)(?:and\\s+)?(?:${EN_WORDS}))*\\b`, 'gi');
 
 // Hindi and Telugu number words are only converted when a unit follows ("do din", "rendu rojulu"),
@@ -154,7 +180,9 @@ export function normalizeText(input) {
     const ds = m.toLowerCase().split(/[\s,.-]+/).filter(Boolean).map((w) => DIGIT_WORDS[w] ?? w);
     return /^[6-9]\d{9}$/.test(ds.join('')) ? ` ${ds.join('')}` : m;
   });
+  t = bpWords(t);
   t = t.replace(EN_NUMBER_RE, (m) => String(wordsToNumber(m)));
+  t = bpDigits(t);
   // Phone digits said in groups ("98 76 54 32 10", "9 8 7 6 5 4 3 2 1 0"): one 10-digit number.
   t = t.replace(/\b(phone|mobile|contact|cell)((?:\s+(?:number|no|nambar|nembar))?(?:\s+(?:is|hai))?\s*:?\s*)((?:\+?91[\s-]*)?(?:\d[\s,.-]*){9}\d)(?![\d])/gi,
     (m, k, mid, d) => k + mid + d.replace(/[\s,.-]/g, '').replace(/^\+?91(?=\d{10}$)/, ''));
@@ -661,18 +689,21 @@ const level = (w) => (LEVEL_WORDS.find(([re]) => re.test(w.trim())) || [null, nu
 
 function detectFindings(clause) {
   const out = [];
-  let m = clause.match(/\b(?:bp|blood pressure)\s*(?:is|of)?\s*(\d{2,3})\s*(?:\/|by|over)\s*(\d{2,3})\b/i);
+  const LEVEL = '(normal|theek|thik|baagundi|bagundi|ok|okay|fine|high|ekkuva(?:\\s*ga)?|ekkuvaga|zyada|jyada|badha(?: hua)?|raised|elevated|low|takkuva|thakkuva|kam)';
+  let m = clause.match(new RegExp(`\\b(?:bp|blood pressure)${VITAL_LINK}(\\d{2,3})\\s*(?:${BP_SEP}\\s*|\\s+)(\\d{2,3})\\b(?!\\s*(?:days?|din|weeks?|months?|years?|hours?|minutes?|mins?)\\b)`, 'i'));
   if (m) out.push(`BP ${m[1]}/${m[2]} mmHg`);
-  else if ((m = clause.match(/\b(?:bp|blood pressure)\s*(?:is|was)?\s*(normal|theek|thik|baagundi|bagundi|ok|okay|fine|high|ekkuva(?:\s*ga)?|ekkuvaga|zyada|jyada|badha(?: hua)?|raised|elevated|low|takkuva|thakkuva|kam)\b/i))) {
+  else if ((m = clause.match(new RegExp(`\\b(?:bp|blood pressure)${VITAL_LINK}${LEVEL}\\b`, 'i')))) {
     out.push(`BP ${level(m[1])}`);
   }
-  m = clause.match(/\b(?:blood sugar|sugar|glucose)\s*(?:levels?)?\s*(?:is|are|was)?\s*(normal|theek|thik|baagundi|bagundi|ok|okay|fine|high|ekkuva(?:\s*ga)?|ekkuvaga|zyada|jyada|badha(?: hua)?|raised|elevated|low|takkuva|thakkuva|kam)\b/i);
+  m = clause.match(new RegExp(`\\b(?:blood sugar|sugar|glucose)\\s*(?:levels?)?${VITAL_LINK}(?:are\\s+)?${LEVEL}\\b`, 'i'));
   if (m) out.push(`Blood sugar ${level(m[1])}`);
-  else if ((m = clause.match(/\b(?:blood sugar|sugar|glucose|rbs|fbs)\s*(?:levels?)?\s*(?:is|are|was)?\s*(\d{2,3})\b/i))) out.push(`Blood sugar ${m[1]} mg/dL`);
-  if ((m = clause.match(/\b(?:temp|temperature)\s*(?:is|was)?\s*(\d{2,3}(?:\.\d)?)\b/i))) out.push(`Temperature ${m[1]}°${Number(m[1]) > 45 ? 'F' : 'C'}`);
-  if ((m = clause.match(/\b(?:spo2|sp o2|oxygen|saturation)\s*(?:is|was)?\s*(\d{2,3})\b/i))) out.push(`SpO2 ${m[1]}%`);
-  if ((m = clause.match(/\b(?:pulse|heart rate)\s*(?:is|was)?\s*(\d{2,3})\b/i))) out.push(`Pulse ${m[1]}/min`);
-  if ((m = clause.match(/\b(?:weight|wt|vajan|vazan|baruvu)\s*(?:is|was)?\s*(\d{1,3}(?:\.\d)?)\s*(?:kg|kgs|kilo|kilos|kilograms?)?\b/i))) out.push(`Weight ${m[1]} kg`);
+  else if ((m = clause.match(new RegExp(`\\b(?:blood sugar|sugar|glucose|rbs|fbs|grbs)\\s*(?:levels?)?${VITAL_LINK}(?:are\\s+)?(\\d{2,3})\\b`, 'i')))) out.push(`Blood sugar ${m[1]} mg/dL`);
+  if ((m = clause.match(new RegExp(`\\b(?:temp|temperature)${VITAL_LINK}(\\d{2,3}(?:\\.\\d)?)\\b`, 'i')))) out.push(`Temperature ${m[1]}°${Number(m[1]) > 45 ? 'F' : 'C'}`);
+  if ((m = clause.match(new RegExp(`\\b(?:spo2|sp o2|oxygen|saturation)${VITAL_LINK}(\\d{2,3})\\b`, 'i')))) out.push(`SpO2 ${m[1]}%`);
+  if ((m = clause.match(new RegExp(`\\b(?:pulse(?: rate)?|heart rate)${VITAL_LINK}(\\d{2,3})\\b`, 'i')))) out.push(`Pulse ${m[1]}/min`);
+  if ((m = clause.match(new RegExp(`\\b(?:respiratory rate|resp rate|breathing rate|rr)${VITAL_LINK}(\\d{1,2})\\b`, 'i')))) out.push(`RR ${m[1]}/min`);
+  if ((m = clause.match(new RegExp(`\\b(?:weight|wt|vajan|vazan|baruvu)${VITAL_LINK}(\\d{1,3}(?:\\.\\d)?)\\s*(?:kg|kgs|kilo|kilos|kilograms?)?\\b`, 'i')))) out.push(`Weight ${m[1]} kg`);
+  if ((m = clause.match(new RegExp(`\\b(?:height|ht)${VITAL_LINK}(\\d{2,3}(?:\\.\\d)?)\\s*(?:cm|cms|centimet(?:er|re)s?)?\\b`, 'i'))) && Number(m[1]) >= 40) out.push(`Height ${m[1]} cm`);
   return out;
 }
 
@@ -1294,6 +1325,9 @@ export function parseCommand(rawText, record) {
   // Checked first so its text is not read as a command.
   let m = t.match(NOTE_COMMAND_RE);
   if (m) return { type: 'note', text: m[1].trim() };
+  // "remove pulse", "delete the BP reading", "BP hatao": take that vital off the record (to say it again).
+  m = t.match(REMOVE_VITAL_RE) || t.match(REMOVE_VITAL_AFTER_RE);
+  if (m) { const v = VITAL_NAMES.find(([, re]) => re.test(m[1].trim())); if (v) return { type: 'removeFinding', label: v[0] }; }
   // "don't confirm", "do not save", "confirm mat karo", "confirm nahi", "confirm vaddu": never a confirm.
   if (NOT_CONFIRM_RE.test(t)) return { type: 'notConfirm' };
   // "yes", "haan ji", "avunu", "correct": the doctor confirms the warnings the app asked about.
@@ -1362,6 +1396,8 @@ export function parseCommand(rawText, record) {
     if (!m) continue;
     const parsed = parseTranscript(m[1]);
     if (parsed.medications.length) return { type: 'addMeds', meds: parsed.medications };
+    // "add temperature 101", "add BP 130 by 80": a vital, never a medicine called "Temperature".
+    if (parseTranscript(m[1], { expectName: false }).findings.length) return { type: 'unknown' };
     // Not in the drug list ("vitamin c 500 mg", "shelcal 500", "b complex"): the words before the
     // dose or timing are the medicine's name. The review screen flags anything still missing.
     const named = m[1].match(/^([a-z][a-z0-9 +-]*?)(?=\s+\d|\s+(?:once|twice|thrice|daily|weekly|at night|at bedtime|in the morning|morning|night|sos|as needed|for|before|after|od|bd|tds|tid|qid|hs|\d+-\d+-\d+)\b|$)/);
@@ -1468,6 +1504,12 @@ const WAKE_RE = new RegExp(`^(?:(?:hey|hi|hello|ok|okay)\\s+)?${WAKE_WORD}(?![a-
 const NOTE_COMMAND_LEAD = `(?:(?:hey|hi|hello|ok|okay)\\s+)?(?:${WAKE_WORD}(?![a-z])[\\s,.:!-]*)?(?:(?:please|pls)\\s+)?(?:(?:add|write|put|make|take)\\s+(?:(?:a|an)\\s+)?(?:(?:to|in|into)\\s+(?:the\\s+)?)?)?(?:a\\s+)?${NOTE_LABEL}(?:\\s+(?:down|that))?\\s*[:,.-]?`;
 const NOTE_COMMAND_RE = new RegExp(`^${NOTE_COMMAND_LEAD}\\s+(.+)$`);
 const NOTE_LEAD_ONLY_RE = new RegExp(`^${NOTE_COMMAND_LEAD}$`);
+// Vitals by the start of their line on the form ("BP 130/80 mmHg", "Pulse 92/min", "Blood sugar 140 mg/dL").
+const VITAL_NAMES = [['BP', /^(?:bp|blood pressure)$/], ['Pulse', /^(?:pulse(?: rate)?|heart rate)$/], ['Temperature', /^(?:temp|temperature)$/],
+  ['SpO2', /^(?:spo2|sp o2|oxygen(?: saturation)?|saturation)$/], ['Weight', /^(?:weight|wt)$/], ['Blood sugar', /^(?:sugar|blood sugar|rbs|fbs|glucose)$/],
+  ['RR', /^(?:rr|respiratory rate|breathing rate)$/], ['Height', /^(?:height|ht)$/]];
+const REMOVE_VITAL_RE = new RegExp(`^(?:(?:hey|hi|ok|okay)\\s+)?(?:${WAKE_WORD}(?![a-z])[\\s,.:!-]*)?(?:(?:please|ok|okay)\\s+)?(?:remove|delete|clear|erase|cancel|drop)\\s+(?:the\\s+)?([a-z0-9 ]+?)(?:\\s+(?:reading|value|entry))?(?:\\s+please)?$`);
+const REMOVE_VITAL_AFTER_RE = /^([a-z0-9 ]+?)\s+(?:hatao|hata do|hatado|hata dijiye|nikalo|teeseyi|teeseyandi|teesey|teesei|tisey|tiseyandi)$/;
 
 /**
  * The words of a spoken note after its label, in the script they were said in:
