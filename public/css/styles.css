@@ -517,3 +517,6 @@ dialog::backdrop { background: rgba(15, 23, 42, 0.45); }
   .pc { flex-direction: column; }
   .pc-grid th span { display: block; }
 }
+
+/* Sarvam | Browser: which speech engine the microphone listens with (doctor's desk, dictation screen) */
+.engine-switch { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center; }

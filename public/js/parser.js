@@ -1700,8 +1700,15 @@ export function parseCommand(rawText, record) {
 // Indian speakers often say v as w ("clin wox", "clean works", "clean walks") and add a vowel ("kilinvox").
 // Also heard: the singular "clean walk", "clean work", "clean book", "clinvok"; "Klein box" / "Kline box";
 // an l or r after the v ("clean blocks", "clean flux"); and u for the o ("clean bucks", "clin vux").
-const WAKE_WORD = '(?:(?:c|k|g)(?:i|a)?l(?:i|ee|ea|e|ei)nn?(?:ic|a|i|e|ton|t)?\\s?(?:v|b|f|w)(?:l|r)?(?:o|a|aa|oo|u)(?:x|ks|cks|cs|kes|xes|rks|lks|rx|s|k|ck|lk|rk)|kleenex|klenex|cleanex|kleenx)';
-const WAKE_RE = new RegExp(`^(?:(?:hey|hi|hello|ok|okay)\\s+)?${WAKE_WORD}(?![a-z])\\s*`);
+const CLINVOX_WORD = '(?:(?:c|k|g)(?:i|a)?l(?:i|ee|ea|e|ei)nn?(?:ic|a|i|e|ton|t)?\\s?(?:v|b|f|w)(?:l|r)?(?:o|a|aa|oo|u)(?:x|ks|cks|cs|kes|xes|rks|lks|rx|s|k|ck|lk|rk)|kleenex|klenex|cleanex|kleenx)';
+// "Sarvam" is a second wake word: it does what "ClinVox" does, and asks for Sarvam's speech for what follows
+// (parseWake returns wakeWord: 'sarvam'). As Chrome writes it: "Sarvam", "sarwam", "survam", "sarvan", "shar vam";
+// Devanagari सर्वम / Telugu సర్వం romanize to "sarvam" (సర్వమ → "sarvama", सरवम → "saravam").
+const SARVAM_WORD = '(?:sh?(?:a|aa|u|e)r\\s?a?(?:v|w|b)(?:a|aa|u|o)(?:m|n)(?:a|m)?)';
+const WAKE_WORD = `(?:${CLINVOX_WORD}|${SARVAM_WORD})`;
+const WAKE_LEAD = '(?:(?:hey|hi|hello|ok|okay|he)\\s+)?'; // "he" is हे (hey) as Devanagari romanizes
+const WAKE_RE = new RegExp(`^${WAKE_LEAD}${WAKE_WORD}(?![a-z])\\s*`);
+const SARVAM_WAKE_RE = new RegExp(`^${WAKE_LEAD}${SARVAM_WORD}(?![a-z])`);
 // A note said on the review screen: "note …", "nurse notes …", "add a note …", "add to the notes …", "write a
 // note …", "note down …", also after the wake word ("ClinVox, note …"): in hands-free the command microphone is
 // already open, but people still say "ClinVox" first.
@@ -1805,6 +1812,9 @@ function explainCommand(rest) {
 }
 
 const WAKE_INTENTS = [
+  // "ClinVox, use Sarvam" / "ClinVox, use browser": which speech engine the microphones listen with.
+  { intent: 'useSarvam', roles: ['doctor', 'nurse', null], re: /^(?:use|switch to|switch|change to|listen with|go to)\s+(?:sh?(?:a|aa|u|e)r\s?a?(?:v|w|b)(?:a|aa|u|o)(?:m|n)(?:a|m)?)(?: (?:speech|voice|mode))?$/ },
+  { intent: 'useBrowser', roles: ['doctor', 'nurse', null], re: /^(?:use|switch to|switch|change to|listen with|go to)\s+(?:the\s+)?(?:browser|chrome|normal|google|default)(?: (?:speech|voice|mode))?$/ },
   { intent: 'off', roles: ['doctor', 'nurse', null], re: /^(?:(?:stop|stap) (?:listening|lisaning|lijaning)|(?:turn|switch) off hands ?free(?: mode)?|(?:hands|hainds|hyands) ?(?:free|phri)(?: mode)? (?:off|oph|aph|band karo|band|aapandi|apandi))$/ },
   { intent: 'next', roles: ['doctor'], re: /^(?:call (?:the )?)?(?:next|nekst|neks|nexs|naxt|max(?= patients?\b)|agla|agala|agle|aglaa)(?: (?:patient|patients|pesent|pashent|mareez|mariz|marij|one|person|token))?(?: (?:ko )?(?:pilavandi|pilavu|piluvu|pilu|bulao|bulaiye|bulaao|bhejo|bhejiye|lao|laiye|randi|call karo))?$/ },
   { intent: 'walkin', roles: ['doctor'], re: new RegExp(`^(?:${NEW_WORD} (?:patient|consultation|consult|walk ?in)|(?:walk ?in|vok in|vak in)(?: patient| consultation)?|start (?:a )?new consultation)$`) },
@@ -1839,7 +1849,8 @@ function wakeText(text) {
  * so "next patient please come in" said in the room does nothing. Returns {intent} or null:
  * doctor: 'next' (call the next patient), 'walkin' (new consultation); nurse: 'intake' (new patient), 'print';
  * both: 'off' (stop listening), 'explain' (read the prescription to the patient), 'dispense' (pharmacist check);
- * the wake word alone: 'wake'. With `awake` (just after "ClinVox" alone,
+ * the wake word alone: 'wake'. Said with "Sarvam" instead of "ClinVox", the result also has wakeWord: 'sarvam'
+ * (the app then listens through Sarvam for that patient). With `awake` (just after "ClinVox" alone,
  * answered with "Yes?") one command is accepted without the wake word. Anything else is null.
  */
 export function parseWake(text, { role = null, awake = false } = {}) {
@@ -1853,11 +1864,12 @@ export function parseWake(text, { role = null, awake = false } = {}) {
     rest = rest.replace(WAKE_RE, '').replace(WAKE_LEAD_FILLER_RE, '').replace(WAKE_TAIL_FILLER_RE, '').trim();
     changed = rest !== before;
   }
-  if (!rest) return m ? { intent: 'wake' } : null;
+  const via = m && SARVAM_WAKE_RE.test(t) ? { wakeWord: 'sarvam' } : {};
+  if (!rest) return m ? { intent: 'wake', ...via } : null;
   const r = role === 'doctor' || role === 'nurse' ? role : null;
   const hit = WAKE_INTENTS.find((x) => x.roles.includes(r) && x.re.test(rest));
-  if (hit && hit.intent === 'explain') return { intent: 'explain', ...explainCommand(rest) };
-  return hit ? { intent: hit.intent } : null;
+  if (hit && hit.intent === 'explain') return { intent: 'explain', ...explainCommand(rest), ...via };
+  return hit ? { intent: hit.intent, ...via } : null;
 }
 
 /**

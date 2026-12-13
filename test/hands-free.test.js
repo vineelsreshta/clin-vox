@@ -2,7 +2,7 @@
 // (stripEndPhrase). Both are pure functions in parser.js; app.js only wires them to the microphone.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseWake, stripEndPhrase } from '../public/js/parser.js';
+import { parseWake, stripEndPhrase, heardWakeWord } from '../public/js/parser.js';
 
 const doctor = { role: 'doctor' };
 const nurse = { role: 'nurse' };
@@ -259,4 +259,34 @@ test('parseWakeAlternatives: the first of the browser\'s guesses that is a comma
   assert.equal(parseWakeAlternatives(['next patient', 'clean water next patient'], doctor), null);
   assert.equal(parseWakeAlternatives([], doctor), null);
   assert.deepEqual(parseWakeAlternatives('ClinVox', doctor), { hit: { intent: 'wake' }, text: 'ClinVox' });
+});
+
+test('"Sarvam" is a second wake word that asks for Sarvam speech', () => {
+  for (const s of ['Sarvam, next patient', 'Hey Sarvam next patient', 'sarwam next patient', 'Survam, next patient', 'sarvan next patient', 'सर्वम नेक्स्ट पेशेंट', 'హే సర్వం next patient']) {
+    assert.deepEqual(parseWake(s, { role: 'doctor' }), { intent: 'next', wakeWord: 'sarvam' }, s);
+  }
+  assert.deepEqual(parseWake('Sarvam, walk in', { role: 'doctor' }), { intent: 'walkin', wakeWord: 'sarvam' });
+  assert.deepEqual(parseWake('Sarvam new patient', { role: 'nurse' }), { intent: 'intake', wakeWord: 'sarvam' });
+  assert.deepEqual(parseWake('Sarvam', { role: 'doctor' }), { intent: 'wake', wakeWord: 'sarvam' });
+  assert.deepEqual(parseWake('Sarvam, explain in Hindi', { role: 'nurse' }), { intent: 'explain', lang: 'hi', wakeWord: 'sarvam' });
+  // "ClinVox" stays as it was: no wakeWord key.
+  assert.deepEqual(parseWake('ClinVox, next patient', { role: 'doctor' }), { intent: 'next' });
+  // Not said to the app.
+  for (const s of ['server next patient', 'next patient Sarvam', 'serum next patient', 'Sarvam is a company']) {
+    assert.equal(parseWake(s, { role: 'doctor' }), null, s);
+  }
+  assert.equal(heardWakeWord('Sarvam something'), true);
+  // "Sarvam, done" ends a dictation like "ClinVox, done", and the wake word goes too.
+  assert.deepEqual(stripEndPhrase('fever for three days. Sarvam, done'), { text: 'fever for three days.', ended: true });
+});
+
+test('"ClinVox, use Sarvam" / "use browser" switch the speech engine on either desk', () => {
+  for (const s of ['ClinVox, use Sarvam', 'ClinVox switch to Sarvam', 'ClinVox listen with sarvam', 'Sarvam, use Sarvam', 'ClinVox use survam speech']) {
+    assert.equal(intent(s, doctor), 'useSarvam', s);
+    assert.equal(intent(s, nurse), 'useSarvam', s);
+  }
+  for (const s of ['ClinVox, use browser', 'ClinVox switch to Chrome', 'ClinVox use the browser speech', 'ClinVox, use normal', 'Sarvam, use browser']) {
+    assert.equal(intent(s, doctor), 'useBrowser', s);
+  }
+  assert.equal(intent('use Sarvam', doctor), null); // the wake word is needed
 });

@@ -91,6 +91,8 @@ const state = {
     backoff: 250, // restart delay after the browser ends the wake session on its own
     resumeAt: 0,
     awakeUntil: 0, // after "ClinVox" alone: one command without the wake word until then
+    awakeVia: null, // 'sarvam' after "Sarvam" alone: the command that follows listens through Sarvam too
+    sarvam: false, // "Sarvam, next patient": this patient's dictation and commands go through Sarvam (until the desk)
     lastActivity: Date.now(), // last voice command, for the 30-minute auto-off
     dictation: null, // the hands-free dictation on the capture screen: { heard, startedAt }
     idleWaitSince: 0,
@@ -131,6 +133,7 @@ function persistDraft() {
 function show(view) {
   if (state.view === 'capture' && view !== 'capture') stopListening(true);
   if (view !== 'review') stopCommandListening();
+  if (view === 'home') useSarvamForPatient(false); // "Sarvam, next patient" lasts for that patient only
   state.hf.dictation = null; // a hands-free dictation belongs to the capture screen it started on
   state.view = view;
   for (const v of ['home', 'capture', 'review', 'rx']) {
@@ -158,6 +161,7 @@ function toast(message, kind = 'info') {
 }
 
 function renderBadges() {
+  renderEngineButton();
   const mode = speechMode();
   const ai = state.config.llmEnabled;
   const speech = {
@@ -202,9 +206,10 @@ function hfStatusText() {
   if (state.view === 'home') {
     if (!state.role) return 'Hands-free · choose Nurse or Doctor first';
     if (Date.now() < state.hf.awakeUntil) return 'Hands-free · yes? Say the command';
-    return state.role === 'nurse' ? 'Hands-free · say “ClinVox, new patient”' : 'Hands-free · say “ClinVox, next patient”';
+    const or = state.config.serverSpeech === 'sarvam' ? ' (or “Sarvam, …” to listen with Sarvam)' : '';
+    return state.role === 'nurse' ? `Hands-free · say “ClinVox, new patient”${or}` : `Hands-free · say “ClinVox, next patient”${or}`;
   }
-  if (state.view === 'capture') return 'Hands-free · dictating: say “done” when you finish';
+  if (state.view === 'capture') return `Hands-free · dictating${state.hf.sarvam ? ' with Sarvam' : ''}: say “done” when you finish`;
   if (state.view === 'review') return `Hands-free · say ${state.draft?.kind === 'intake' ? '“Send”' : '“Save”'}, a change, or “Read back”`;
   return 'Hands-free · go back to the desk to use “ClinVox”';
 }
@@ -367,15 +372,18 @@ function onWakeHeard(text, alts = []) {
     return;
   }
   state.hf.lastActivity = Date.now();
+  const viaSarvam = hit.wakeWord === 'sarvam' || (awake && state.hf.awakeVia === 'sarvam');
   state.hf.awakeUntil = 0;
+  state.hf.awakeVia = null;
   if (hit.intent === 'wake') {
     state.hf.awakeUntil = Date.now() + HF_AWAKE_MS;
+    state.hf.awakeVia = viaSarvam ? 'sarvam' : null;
     renderHandsFree();
     setTimeout(renderHandsFree, HF_AWAKE_MS + 50);
     speak('Yes?');
     return;
   }
-  runWakeIntent(hit.intent, hit);
+  runWakeIntent(hit.intent, { ...hit, viaSarvam });
 }
 
 async function runWakeIntent(intent, hit = null) {
@@ -386,10 +394,15 @@ async function runWakeIntent(intent, hit = null) {
     speak('Hands-free off.');
     return;
   }
+  if (intent === 'useSarvam' || intent === 'useBrowser') { setListenEngine(intent === 'useSarvam' ? 'server' : 'browser', { spoken: true }); return; }
   if (intent === 'print') { printNextReady(); return; }
   if (intent === 'printHandover') { printNextReady({ handover: true }); return; }
   if (intent === 'handover') { handOverByVoice(); return; }
-  if (intent === 'explain' || intent === 'dispense') { voiceOnPrescription(intent, hit?.lang); return; }
+  if (intent === 'explain' || intent === 'dispense') {
+    if (hit?.viaSarvam) useSarvamForPatient(true);
+    voiceOnPrescription(intent, hit?.lang);
+    return;
+  }
   if (intent === 'next' && !queueInfo().waiting.length) {
     toast('Nobody is waiting.', 'info');
     speak('Nobody is waiting.');
@@ -402,6 +415,7 @@ async function runWakeIntent(intent, hit = null) {
   state.hf.switching = false;
   if (state.view === 'rx') show('home'); // "ClinVox, next patient" said over an open prescription
   if (state.view !== 'home' || !handsFreeOn()) { syncWake(); return; }
+  if (hit?.viaSarvam && ['next', 'walkin', 'intake'].includes(intent)) useSarvamForPatient(true);
   if (intent === 'next') {
     const next = queueInfo().waiting[0];
     if (!next) { syncWake(); speak('Nobody is waiting.'); return; }
@@ -760,6 +774,7 @@ function renderDoctorHome() {
       <div class="hero-actions">
         <button class="btn btn-primary btn-xl" id="btn-callnext" type="button">▶ Call next patient</button>
         <button class="btn btn-ghost" id="btn-walkin" type="button">🎙 Walk-in (no intake)</button>
+        ${engineSwitchHtml()}
       </div>
     </div>
     <div class="card">
@@ -977,6 +992,7 @@ function renderCapture() {
         <label class="field-inline" for="lang">Language
           <select id="lang">${LANGS.map((l) => `<option value="${l.code}" ${l.code === state.language ? 'selected' : ''}>${l.label}</option>`).join('')}</select>
         </label>
+        ${engineSwitchHtml()}
         <button id="btn-mic" class="mic" type="button" aria-pressed="false" aria-label="Start dictation" ${sr ? '' : 'disabled'}>${MIC_ICON}</button>
         <p id="mic-status" class="mic-status">${sr ? 'Tap the mic, or hold <kbd>Space</kbd>, and speak the consultation.' : 'The live mic needs Chrome or Edge. You can still dictate into the box with Wispr Flow, or type.'}</p>
         <button id="btn-flow" class="btn btn-flow" type="button" aria-pressed="${state.settings.flowMode ? 'true' : 'false'}">⌨ ${state.settings.flowMode ? 'Wispr Flow is on' : 'Dictate with Wispr Flow'}</button>
@@ -2583,9 +2599,68 @@ const SERVER_SPEECH = { 'wispr-flow': 'the Wispr Flow API', sarvam: 'Sarvam', 'o
 // in Settings for the other engines. "listenWith": 'server' | 'browser' (unset = the default). A clinic that
 // turned cloud speech off keeps audio off cloud services: Sarvam only if they tick it themselves.
 const listenWithServer = () => Boolean(SERVER_SPEECH[state.config.serverSpeech])
-  && (state.settings.listenWith || (state.config.serverSpeech === 'sarvam' && state.settings.allowCloudSpeech !== false ? 'server' : 'browser')) === 'server';
+  && (state.hf.sarvam && state.config.serverSpeech === 'sarvam' ? 'server' : state.settings.listenWith || (state.config.serverSpeech === 'sarvam' && state.settings.allowCloudSpeech !== false ? 'server' : 'browser')) === 'server';
 function applyListenEngine() {
   setServerRecognition(listenWithServer() ? serverRecognition((audio, lang) => transcribeAudio(audio, lang)) : null);
+}
+// The top-bar switch (and "ClinVox, use Sarvam" / "use browser"): which engine every microphone listens with,
+// remembered on this device; the same setting as Settings → "Listen with Sarvam". An open microphone keeps
+// its engine until it closes; the next one uses the new choice.
+function setListenEngine(engine, { spoken = false } = {}) {
+  if (engine === 'server' && !SERVER_SPEECH[state.config.serverSpeech]) {
+    const msg = 'Sarvam speech is not set up on this server. Add SARVAM_API_KEY and restart ClinVox.';
+    toast(msg, 'warn'); if (spoken) speak('Sarvam is not set up.'); return;
+  }
+  if (state.listening) { toast('Stop the microphone first, then switch.', 'warn'); return; }
+  state.settings = { ...state.settings, listenWith: engine };
+  saveSettings(state.settings);
+  state.hf.sarvam = false;
+  applyListenEngine();
+  renderBadges();
+  stopWake(); // restarts with the new engine where it applies
+  syncWake();
+  if (state.view === 'capture') updateMicUI();
+  const name = engine === 'server' ? SERVER_SPEECH[state.config.serverSpeech] : "the browser's speech";
+  toast(`🎙 Listening with ${name}.`, 'ok');
+  if (spoken) speak(engine === 'server' ? `Using ${SERVER_SPEECH[state.config.serverSpeech]}.` : 'Using browser speech.');
+}
+// The same switch on the doctor's desk and the dictation screen: [Sarvam | Browser].
+function engineSwitchHtml() {
+  if (!SERVER_SPEECH[state.config.serverSpeech]) return '';
+  const name = state.config.serverSpeech === 'sarvam' ? 'Sarvam' : SERVER_SPEECH[state.config.serverSpeech];
+  const server = listenWithServer();
+  return `<div class="engine-switch" role="group" aria-label="The microphone listens with">
+    <span class="small muted">🎙 Mic listens with</span>
+    <button type="button" class="btn btn-sm btn-ghost hf-toggle" data-engine="server" aria-pressed="${server}">${esc(name)}</button>
+    <button type="button" class="btn btn-sm btn-ghost hf-toggle" data-engine="browser" aria-pressed="${!server}">Browser</button>
+  </div>`;
+}
+function renderEngineButton() {
+  const server = listenWithServer();
+  document.querySelectorAll('[data-engine]').forEach((b) => b.setAttribute('aria-pressed', String((b.dataset.engine === 'server') === server)));
+  const btn = $('#btn-engine');
+  if (!btn) return;
+  btn.hidden = !SERVER_SPEECH[state.config.serverSpeech];
+  if (btn.hidden) return;
+  const name = state.config.serverSpeech === 'sarvam' ? 'Sarvam' : SERVER_SPEECH[state.config.serverSpeech];
+  btn.textContent = `🎙 Speech: ${server ? name : 'Browser'}${state.hf.sarvam && !(state.settings.listenWith === 'server') ? ' (this patient)' : ''}`;
+  btn.setAttribute('aria-pressed', String(server));
+  btn.title = server
+    ? `Listening with ${SERVER_SPEECH[state.config.serverSpeech]}. Click to use the browser's speech (or say “ClinVox, use browser”).`
+    : `Listening with the browser's speech. Click to use ${SERVER_SPEECH[state.config.serverSpeech]} (or say “ClinVox, use Sarvam”).`;
+}
+
+// The "Sarvam" wake word: listen through Sarvam for this patient (dictation, review commands, 🎙 buttons),
+// whatever Settings say. It ends back on the desk (show('home')), where "ClinVox" follows Settings again.
+function useSarvamForPatient(on) {
+  if (on && state.config.serverSpeech !== 'sarvam') {
+    toast('Sarvam speech is not set up on this server (SARVAM_API_KEY), so the browser\'s speech listens.', 'warn');
+    on = false;
+  }
+  if (Boolean(state.hf.sarvam) === Boolean(on)) return;
+  state.hf.sarvam = Boolean(on);
+  applyListenEngine();
+  renderBadges();
 }
 // How long a command or 🎙 field waits after a phrase for more words. Server speech already cut the phrase at
 // a pause (and took a moment to answer), so it waits less than the browser's live words need.
@@ -3059,6 +3134,11 @@ function bindGlobal() {
   $('#brand').onclick = (e) => { e.preventDefault(); show('home'); };
   $('#btn-settings').onclick = openSettings;
   $('#btn-handsfree').onclick = () => setHandsFree(!state.settings.handsFree);
+  $('#btn-engine').onclick = () => setListenEngine(listenWithServer() ? 'browser' : 'server');
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest?.('[data-engine]');
+    if (b && b.dataset.engine !== (listenWithServer() ? 'server' : 'browser')) setListenEngine(b.dataset.engine);
+  });
   document.addEventListener('visibilitychange', syncWake); // hands-free: pause while hidden, resume when visible
   $('#btn-role').onclick = () => {
     state.role = null;
