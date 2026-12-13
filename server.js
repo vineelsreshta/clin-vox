@@ -20,6 +20,8 @@ const LLM_BASE_URL = (process.env.LLM_BASE_URL || 'https://api.openai.com/v1').t
 const LLM_MODEL = (process.env.LLM_MODEL || 'gpt-4o-mini').trim();
 const VERSION = '0.2.0';
 const RATE_LIMIT = Number(process.env.EXTRACT_RATE_LIMIT) || 30; // AI extractions per client per minute
+// Server speech listens phrase by phrase (one request per phrase), so it has its own, larger budget.
+const SPEECH_RATE_LIMIT = Number(process.env.SPEECH_RATE_LIMIT) || 120;
 
 // A bad LLM_BASE_URL must not crash the server: AI stays off and the app uses its on-device parser.
 let LLM_HOST = null;
@@ -128,15 +130,16 @@ function checkSameOrigin(req) {
   try { return new URL(origin).host === req.headers.host; } catch { return false; }
 }
 
-const hits = new Map(); // client ip -> timestamps in the last minute
-function rateLimited(req) {
+const hits = new Map(); // client ip -> timestamps in the last minute (AI)
+const speechHits = new Map(); // the same for server speech
+function rateLimited(req, { map = hits, limit = RATE_LIMIT } = {}) {
   const ip = req.socket.remoteAddress || 'unknown';
   const now = Date.now();
-  const recent = (hits.get(ip) || []).filter((t) => now - t < 60_000);
+  const recent = (map.get(ip) || []).filter((t) => now - t < 60_000);
   recent.push(now);
-  hits.set(ip, recent);
-  if (hits.size > 5000) for (const [k, v] of hits) if (!v.some((t) => now - t < 60_000)) hits.delete(k);
-  return recent.length > RATE_LIMIT;
+  map.set(ip, recent);
+  if (map.size > 5000) for (const [k, v] of map) if (!v.some((t) => now - t < 60_000)) map.delete(k);
+  return recent.length > limit;
 }
 
 function extractJson(content) {
@@ -422,7 +425,7 @@ const handler = async (req, res) => {
         message: AI_ENABLED ? `AI extraction on (${LLM_MODEL})` : 'AI key not set: using the on-device parser',
         clinicStore: true,
         pinRequired: Boolean(CLINIC_PIN),
-        // Server speech: 'wispr-flow' (Flow API key set), 'open-model' (ASR_URL set) or null (off).
+        // Server speech: 'wispr-flow' (Flow API key set), 'sarvam' (Sarvam key set), 'open-model' (ASR_URL set) or null (off).
         serverSpeech: speechProvider(),
       });
     }
@@ -432,7 +435,7 @@ const handler = async (req, res) => {
       if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'json_required', message: 'Send Content-Type: application/json.' });
       if (!speechProvider()) return send(res, 501, { error: 'speech_not_configured', message: 'Server speech is off: use Chrome or Wispr Flow dictation.' });
       if (!pinOk(req)) return send(res, 401, { error: 'pin_required', message: 'Enter the clinic PIN.' });
-      if (rateLimited(req)) return send(res, 429, { error: 'rate_limited', message: 'Too many requests.' }, undefined, { 'Retry-After': '60' });
+      if (rateLimited(req, { map: speechHits, limit: SPEECH_RATE_LIMIT })) return send(res, 429, { error: 'rate_limited', message: 'Too many requests.' }, undefined, { 'Retry-After': '60' });
       const raw = await readBody(req, Math.ceil(MAX_AUDIO_BYTES * 4 / 3) + 4096);
       let payload;
       try { payload = JSON.parse(raw || '{}'); } catch { return send(res, 400, { error: 'bad_json' }); }

@@ -4,22 +4,31 @@
 // otherwise the browser's speech service may process audio in the cloud.
 // Speech synthesis (read-back): runs locally in every modern browser.
 
-export function recognitionSupported() {
-  return typeof window !== 'undefined' && !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+// Server speech (server-listen.js): when set, Listeners use it instead of the browser, except those made with
+// engine: 'browser' (hands-free keeps the wake word "ClinVox" on the browser's speech).
+let ServerRecognition = null;
+export function setServerRecognition(Ctor) { ServerRecognition = Ctor || null; }
+export const serverListening = () => Boolean(ServerRecognition);
+let serverProblem = '';
+
+/** Can anything listen here? browserOnly: the browser's own recogniser, leaving server speech out. */
+export function recognitionSupported({ browserOnly = false } = {}) {
+  return (!browserOnly && Boolean(ServerRecognition)) || (typeof window !== 'undefined' && !!(window.SpeechRecognition || window.webkitSpeechRecognition));
 }
 
 export function synthesisSupported() {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
 }
 
-const Recognition = () => (typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null);
+const BrowserRecognition = () => (typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null);
+const Recognition = () => ServerRecognition || BrowserRecognition();
 
 /**
  * Can this browser recognise `lang` on the device itself?
  * Returns 'available' | 'downloadable' | 'downloading' | 'unavailable' | 'unsupported'.
  */
 export async function onDeviceStatus(lang) {
-  const C = Recognition();
+  const C = BrowserRecognition();
   if (!C || typeof C.available !== 'function') return 'unsupported';
   try {
     return await C.available({ langs: [lang], processLocally: true });
@@ -30,7 +39,7 @@ export async function onDeviceStatus(lang) {
 
 /** Ask the browser to download the on-device language pack. Resolves true when installed. */
 export async function installOnDevice(lang) {
-  const C = Recognition();
+  const C = BrowserRecognition();
   if (!C || typeof C.install !== 'function') return false;
   try {
     return Boolean(await C.install({ langs: [lang], processLocally: true }));
@@ -47,8 +56,9 @@ export const recognitionsLive = () => liveRecognitions;
 export class Listener {
   // maxAlternatives > 1: onFinal also gets the browser's other guesses for the phrase, best first (hands-free
   // uses them to find the wake word when the best guess misheard it).
-  constructor({ lang = 'en-IN', continuous = true, processLocally = false, maxAlternatives = 1, onStart, onInterim, onFinal, onEnd, onError } = {}) {
-    const Ctor = Recognition();
+  constructor({ lang = 'en-IN', continuous = true, processLocally = false, maxAlternatives = 1, engine = null, onStart, onInterim, onFinal, onEnd, onError } = {}) {
+    this.browser = engine === 'browser' || !ServerRecognition;
+    const Ctor = this.browser ? BrowserRecognition() : ServerRecognition;
     this.rec = Ctor ? new Ctor() : null;
     this.active = false;
     if (!this.rec) return;
@@ -67,7 +77,7 @@ export class Listener {
       }
       onInterim?.(interim);
     };
-    this.rec.onerror = (e) => onError?.(e.error || 'unknown');
+    this.rec.onerror = (e) => { if (e.error === 'server-speech') serverProblem = e.message || ''; onError?.(e.error || 'unknown'); };
     this.rec.onend = () => {
       this.active = false;
       if (this.live) { this.live = false; liveRecognitions = Math.max(0, liveRecognitions - 1); }
@@ -77,6 +87,8 @@ export class Listener {
 
   start() {
     if (!this.rec) return false;
+    // The browser's recogniser opens the microphone itself: let go of server speech's first.
+    if (this.browser) ServerRecognition?.release?.();
     try {
       this.rec.start();
       if (!this.live) { this.live = true; liveRecognitions++; }
@@ -108,6 +120,8 @@ export function speechErrorMessage(code) {
       return 'This language is not available for on-device speech yet. Type, use Wispr Flow, or allow cloud speech in Settings.';
     case 'aborted':
       return '';
+    case 'server-speech':
+      return serverProblem || 'Server speech failed: type, or turn off server listening in Settings.';
     default:
       return `Speech recognition stopped (${code}).`;
   }

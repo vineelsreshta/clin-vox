@@ -170,6 +170,9 @@ export function normalizeText(input) {
   t = t.replace(/\btree\b(?=\s+(?:times?|days?|weeks?|months?|tablets?|tabs?|capsules?|doses?)\b)/gi, 'three');
   t = t.replace(/\bfife\b(?=\s+(?:times?|days?|weeks?|months?|tablets?|tabs?|capsules?|doses?|mg|ml)\b)/gi, 'five');
   t = t.replace(/\bfe+\s+male\b/gi, 'female'); // "fe male" is female, not male
+  // Server speech (Sarvam) can run a number word and its unit together: "For ThreeDays", "twoweeks".
+  t = t.replace(/\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fourteen|fifteen|twenty|thirty)(days?|weeks?|months?|times|hours?)\b/gi, '$1 $2');
+  t = t.replace(/(\d)\s*(by|over)\s*(?=\d)/gi, '$1 $2 '); // "BP 130By 80", "120over80"
   t = joinDigitWords(t);
   t = t.replace(SPELLED_PATTERN_RE, (m, a, b, c) => [a, b, c].map((w) => SPELLED_DOSE[w.toLowerCase()]).join('-'));
   t = t.replace(PHONE_WORDS_RE, (m, lead, digits) => lead + digits.toLowerCase().split(/[\s,-]+/).map((w) => DIGIT_WORDS[w] ?? w).join(''));
@@ -618,6 +621,8 @@ const NON_DRUG_WORDS = new Set([
   'mean', 'sorry', 'kaadu', 'kadu', 'nahi', 'nahin', 'actually', 'correction', 'rather', 'matlab', 'scratch', 'instead',
   'wait', 'okay', 'please', 'that', 'this', 'than', 'only', 'each', 'total', 'maximum', 'upto', 'from',
   'roju', 'rojuku', 'subah', 'morning', 'night', 'evening', 'raatri',
+  // Advice words that sound like drug names: "monitor BP at home" is not Montelukast.
+  'monitor', 'physiotherapy', 'exercise', 'exercises', 'gargles', 'fomentation', 'sponging',
 ]);
 const UNKNOWN_DRUG_RE = /(?<![\w-])([a-z][a-z-]{3,})\s+(\d+(?:\.\d+)?)\s*(mg|mcg|gm|g|ml|iu)\b/gi;
 const OTHER_DRUG_PHRASE_RE = OTHER_DRUG_PHRASES.length
@@ -984,7 +989,8 @@ function parseHeader(header, expectName = true) {
     c = c.replace(SEX_WORDS, ' ').replace(/\s+/g, ' ').trim();
     SEX_WORDS.lastIndex = 0;
     if (!c) return;
-    const symptoms = detectSymptoms(c);
+    // Advice, not a complaint: "avoid cold drinks", "do not drink cold water", "sponging if fever is high".
+    const symptoms = ADVICE_LEAD_RE.test(c) ? [] : detectSymptoms(c);
     const fnd = detectFindings(c);
     findings.push(...fnd);
     const since = detectSince(c);
@@ -1028,7 +1034,16 @@ const KNOWN_DIAGNOSES = ['viral fever', 'viral infection', 'urti', 'upper respir
   'migraine', 'tension headache', 'vertigo', 'anaemia', 'anemia', 'hypothyroidism', 'dengue', 'typhoid', 'enteric fever', 'malaria',
   'conjunctivitis', 'dermatitis', 'fungal infection', 'scabies', 'osteoarthritis', 'low back pain', 'sprain'].join('|');
 const KNOWN_DIAGNOSIS_RE = new RegExp(`(?:^|[;,.])\\s*((?:(?:acute|chronic|mild|suspected|seasonal)\\s+)?(?:${KNOWN_DIAGNOSES}))\\s*(?=[;,.]|$)`, 'i');
-const ADVICE_HINT = /\b(?:drink|water|fluids?|rest|avoid|alcohol|sharab|sharaab|daaru|smoking|driving|sun|dhoop|stop|steam|gargles?|diet|exercise|walk|sleep|salt|namak|uppu|sweets?|mithai|teepi|junk|cold drinks?|tea|coffee|chai|ghee|non[\s-]?veg|oily|spicy|fried|paani|pani|aaram|parhez|neellu|vishranti|warm|plenty|light food|soft diet|monitor|check sugar|check bp)\b/i;
+/** The advice in the doctor's words: "Advice, drink water." / "Advise him to rest" → "drink water" / "rest". */
+export function adviceWords(text) {
+  return String(text || '').trim()
+    .replace(/^(?:(?:give|add)\s+)?(?:advice|advise[sd]?|salaha|salah|suggestion|सलाह|సలహా)\s*(?:is|that|[:,.;-])?\s*/i, '')
+    .replace(/^(?:(?:him|her|them|the patient|patient)\s+)?(?:to\s+)(?=\w)/i, '')
+    .replace(/[\s.]+$/, '').trim();
+}
+// A clause that starts like advice: what the patient should do ("avoid…", "keep the wound clean", "wear a mask").
+const ADVICE_LEAD_RE = /^\s*(?:(?:add\s+)?advi[cs]e[sd]?\s*(?:is|to|that|:|-)?\s*)?(?:avoid|don'?t|do not|never|drink|eat|take (?:\w+ )?rest|bed rest|keep|wear|use|apply|elevate|tepid|sponging|reduce|increase|walk|exercise|gargle|steam|hand hygiene)\b/i;
+const ADVICE_HINT = /\b(?:drink|water|fluids?|rest|avoid|alcohol|sharab|sharaab|daaru|smoking|driving|sun|dhoop|stop|steam|gargles?|diet|exercises?|physiotherapy|physio|yoga|walking|meditation|pranayama?|walk|sleep|salt|namak|uppu|sweets?|mithai|teepi|junk|cold drinks?|tea|coffee|chai|ghee|non[\s-]?veg|oily|spicy|fried|paani|pani|aaram|parhez|neellu|vishranti|warm|plenty|light food|soft diet|monitor|check sugar|check bp)\b/i;
 
 // A note: "Note: came with her son", "nurse notes allergic to penicillin", "doctor's note …", and नोट / नोट्स /
 // నోట్ / నోట్స్ as the app romanizes them ("note", "nots"). In a dictation the note is the speaker's words up to
@@ -1297,7 +1312,7 @@ export function parseTranscript(transcript, { expectName = true, intake = false 
   record.medications = mergeDuplicateMedications(stops.medications, { keepConflicts: true });
   advice.push(...stops.advice);
 
-  for (const l of leftovers) if (ADVICE_HINT.test(l)) advice.push(sentence(l.replace(/^\s*(?:advice|advise[sd]?|salaha|salah)\s*(?:is|:|-)?\s*/i, '')));
+  for (const l of leftovers) if (ADVICE_HINT.test(l) || (ADVICE_LEAD_RE.test(l) && /\s\S/.test(l.trim()))) advice.push(sentence(adviceWords(l)).replace(/\b(bp|ors|spo2)\b/gi, (w) => w.toUpperCase()));
   record.advice = [...new Set(advice)];
   return applyUnitAssumptions(record);
 }
@@ -1489,8 +1504,11 @@ export function parseCommand(rawText, record) {
   const cleared = clearCommand(bare, record);
   if (cleared) return cleared;
   // "advice come fasting for the blood test", "सलाह …", "సలహా …": always advice, whatever it says.
-  const adv = t.match(/^(?:(?:give|add)\s+)?(?:advice|advise[sd]?|salaha|salah|suggestion)\s*(?:is|that|:|-)?\s+(.+)$/);
-  if (adv) return { type: 'advice', text: adv[1].trim() };
+  // Server speech writes "Advice, drink plenty of water." and "Advise him to rest."; "Advice." alone (said before a
+  // pause) opens the Advice microphone for the words that follow.
+  const adv = t.match(/^(?:(?:give|add)\s+)?(?:advice|advise[sd]?|salaha|salah|suggestion)\s*(?:is|that|[:,.;-])?\s+(.+)$/);
+  if (adv && adviceWords(t)) return { type: 'advice', text: adviceWords(t) };
+  if (/^(?:(?:give|add)\s+)?(?:advice|advise|salaha|salah)\s*[.:,]?$/.test(t)) return { type: 'advice', text: '' };
   // A note for the record: "note patient is a smoker", "nurse notes …", "ClinVox, note …", "नोट ...".
   // Checked first so its text is not read as a command.
   let m = t.match(NOTE_COMMAND_RE);
@@ -1788,7 +1806,7 @@ function explainCommand(rest) {
 
 const WAKE_INTENTS = [
   { intent: 'off', roles: ['doctor', 'nurse', null], re: /^(?:(?:stop|stap) (?:listening|lisaning|lijaning)|(?:turn|switch) off hands ?free(?: mode)?|(?:hands|hainds|hyands) ?(?:free|phri)(?: mode)? (?:off|oph|aph|band karo|band|aapandi|apandi))$/ },
-  { intent: 'next', roles: ['doctor'], re: /^(?:call (?:the )?)?(?:next|nekst|neks|nexs|naxt|agla|agala|agle|aglaa)(?: (?:patient|patients|pesent|pashent|mareez|mariz|marij|one|person|token))?(?: (?:ko )?(?:pilavandi|pilavu|piluvu|pilu|bulao|bulaiye|bulaao|bhejo|bhejiye|lao|laiye|randi|call karo))?$/ },
+  { intent: 'next', roles: ['doctor'], re: /^(?:call (?:the )?)?(?:next|nekst|neks|nexs|naxt|max(?= patients?\b)|agla|agala|agle|aglaa)(?: (?:patient|patients|pesent|pashent|mareez|mariz|marij|one|person|token))?(?: (?:ko )?(?:pilavandi|pilavu|piluvu|pilu|bulao|bulaiye|bulaao|bhejo|bhejiye|lao|laiye|randi|call karo))?$/ },
   { intent: 'walkin', roles: ['doctor'], re: new RegExp(`^(?:${NEW_WORD} (?:patient|consultation|consult|walk ?in)|(?:walk ?in|vok in|vak in)(?: patient| consultation)?|start (?:a )?new consultation)$`) },
   { intent: 'intake', roles: ['nurse'], re: new RegExp(`^${NEW_WORD} (?:patient(?: intake)?|intake|registration|entry)$`) },
   // "print and hand over", "print karo aur hand over karo", "print karke de do", "print chesi ivvandi / hand over cheyandi"
@@ -1810,6 +1828,8 @@ function wakeText(text) {
   return romanizeIndic(String(text || '')).toLowerCase()
     .replace(/['’‘`]/g, '')
     .replace(/[^a-z0-9\s]+/g, ' ')
+    // Server speech (Sarvam) can run words together: "Clinvox Maxpatient", "nextpatient".
+    .replace(/\b([a-z]{3,})(patients?)\b/g, '$1 $2')
     .replace(/\s+/g, ' ')
     .trim();
 }

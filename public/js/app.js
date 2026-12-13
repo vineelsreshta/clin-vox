@@ -6,11 +6,12 @@ import {
   emptyRecord, patientHistory, normalizePhone, pruneAcknowledgements, shiftAcknowledgements,
   formatAge, brandOf, useOf, recordAllergies,
 } from './clinical.js';
-import { noteWords, complaintsFrom } from './parser.js';
+import { noteWords, complaintsFrom, adviceWords } from './parser.js';
 import {
   Listener, speak as speakNow, stopSpeaking, isSpeaking, recognitionsLive, recognitionSupported, synthesisSupported,
-  speechErrorMessage, onDeviceStatus, installOnDevice, voiceStatus, speakSequence, chime,
+  speechErrorMessage, onDeviceStatus, installOnDevice, voiceStatus, speakSequence, chime, setServerRecognition, serverListening,
 } from './speech.js';
+import { serverRecognition } from './server-listen.js';
 import { queueEvents, announcementQueue, LANG_NAMES, shortLang } from './announce.js';
 import { patientInstructions, listenUrl, PATIENT_LANGS as CARD_LANGS } from './patient-voice.js';
 import { qrSvg } from './qr.js';
@@ -102,8 +103,13 @@ state.language = state.settings.language;
 // ---------- shell ----------
 // ---------- speech mode: on-device first, cloud only if allowed ----------
 // 'local': audio stays on this device. 'cloud': the browser's speech service. 'off': type or Wispr Flow.
+// 'server': the microphones listen through the clinic's server speech engine (Sarvam…), set in Settings; the
+// hands-free wake word stays on the browser's speech (browserSpeechMode) when that is available.
 function speechMode() {
-  if (!recognitionSupported()) return 'off';
+  return serverListening() ? 'server' : browserSpeechMode();
+}
+function browserSpeechMode() {
+  if (!recognitionSupported({ browserOnly: true })) return 'off';
   if (state.speech.status === 'available') return 'local';
   return state.settings.allowCloudSpeech ? 'cloud' : 'off';
 }
@@ -155,6 +161,7 @@ function renderBadges() {
   const mode = speechMode();
   const ai = state.config.llmEnabled;
   const speech = {
+    server: ['badge-ai', `Speech: ${SERVER_SPEECH[state.config.serverSpeech] || 'server'}`, `Dictation, commands and the 🎙 buttons record each phrase here and send it through this ClinVox server to ${SERVER_SPEECH[state.config.serverSpeech] || 'the speech engine'} for the text; the hands-free wake word “ClinVox” stays on the browser's speech. ClinVox never stores audio. Turn it off in Settings to use the browser's speech everywhere.`],
     local: ['badge-local', 'Processing: Local', 'Speech is recognised on this device. Audio never leaves it.'],
     cloud: ['badge-warn', 'Processing: Cloud (demo)', 'On-device speech is not available for this language in this browser, so the browser speech service processes the audio (it may be in the cloud). ClinVox never stores audio. Turn this off in Settings.'],
     off: ['badge-warn', 'Speech: type or Wispr Flow', recognitionSupported() ? 'On-device speech is not available for this language and cloud speech is off in Settings.' : 'Use Chrome or Edge for the live mic, or dictate into the text box with Wispr Flow.'],
@@ -279,7 +286,10 @@ function startWake() {
   const listener = new Listener({
     lang: state.language,
     continuous: true,
-    processLocally: speechMode() === 'local',
+    // The wake word on the browser's speech (quick, free, nothing leaves for it); server speech only if the
+    // browser cannot listen here.
+    engine: browserSpeechMode() !== 'off' ? 'browser' : null,
+    processLocally: browserSpeechMode() === 'local',
     maxAlternatives: HF_ALTERNATIVES,
     onStart: () => {
       if (state.hf.wake !== listener) return;
@@ -288,7 +298,11 @@ function startWake() {
       renderHandsFree();
     },
     onFinal: (t, alts) => { if (state.hf.wake === listener) onWakeHeard(t, alts); },
-    onError: (code) => { if (state.hf.wake === listener && HF_FATAL.has(code)) handsFreeFatal(code); },
+    onError: (code) => {
+      if (state.hf.wake !== listener) return;
+      if (HF_FATAL.has(code)) handsFreeFatal(code);
+      else if (code === 'server-speech') toast(speechErrorMessage(code), 'warn');
+    },
     onEnd: () => {
       if (state.hf.wake !== listener) return; // stopped on purpose
       // The browser ends continuous sessions on its own (silence, time limit, network): listen again,
@@ -1029,7 +1043,8 @@ function updateMicUI() {
   btn.setAttribute('aria-label', state.listening ? 'Stop dictation' : 'Start dictation');
   const status = $('#mic-status');
   if (status) {
-    const where = mode === 'local' ? ' <span class="chip chip-ok">on-device</span>' : mode === 'cloud' ? ' <span class="chip chip-warn">browser cloud speech</span>' : '';
+    const where = mode === 'local' ? ' <span class="chip chip-ok">on-device</span>' : mode === 'cloud' ? ' <span class="chip chip-warn">browser cloud speech</span>'
+      : mode === 'server' ? ` <span class="chip chip-ok">${esc(SERVER_SPEECH[state.config.serverSpeech] || 'server speech')}</span>` : '';
     status.innerHTML = mode === 'off'
       ? (recognitionSupported()
         ? 'On-device speech is not available for this language here, and cloud speech is off in Settings. Type, or dictate into the box with Wispr Flow.'
@@ -1082,6 +1097,7 @@ function startListening() {
       const before = (ta ? ta.value : state.transcript).trim();
       let next = `${before} ${t.trim()}`.trim();
       let ended = false;
+      if (serverListening() && t.trim()) state.serverDictated = serverDictatedKey();
       if (hfActive()) {
         state.hf.lastActivity = Date.now();
         // A finished phrase follows a pause: "ho gaya" said on its own after one ends the dictation.
@@ -1313,7 +1329,7 @@ function fieldDictation(target, btn) {
     continuous: true,
     onStart: () => { setCommandStatus(`🎙 ${name}: speak now, tap 🎙 again when done`); btn?.classList.add('is-on'); stopAfter(15000); },
     onInterim: (t) => { interim = t || ''; if (t) { setCommandStatus(`🎙 ${name}: “${`${heard} ${interim}`.trim()}”`); stopAfter(3500); } },
-    onFinal: (t) => { heard = `${heard} ${t}`.trim(); interim = ''; setCommandStatus(`🎙 ${name}: “${heard}”`); stopAfter(3000); },
+    onFinal: (t) => { heard = `${heard} ${t}`.trim(); interim = ''; setCommandStatus(`🎙 ${name}: “${heard}”`); stopAfter(afterPhraseMs()); },
     onEnd: () => {
       clearTimeout(silence);
       state.field = null;
@@ -1335,7 +1351,11 @@ function fieldDictation(target, btn) {
 function applyFieldSpeech(target, raw) {
   const d = state.draft;
   const own = raw.trim();
-  if (target === 'advice') { d.advice.push(own.charAt(0).toUpperCase() + own.slice(1)); return `Advice: ${own}`; }
+  if (target === 'advice') {
+    const words = adviceWords(own) || own;
+    d.advice.push(words.charAt(0).toUpperCase() + words.slice(1));
+    return `Advice: ${words}`;
+  }
   if (target === 'notes') { d.notes = d.notes ? `${d.notes}\n${own}` : own; return `Note: ${own}`; }
   if (target === 'diagnosis') {
     const dx = parseTranscript(`diagnosis ${normalizeText(own)}`, { expectName: false }).diagnosis || own;
@@ -1396,7 +1416,7 @@ function renderReview() {
     </div>` : '';
   const commands = intake
     ? ['Vitals: “BP 120 by 80”, “temperature 101”, “weight 60 kg”', 'Complaints: “cough for 3 days”', '“Note: allergic to penicillin”', '“Clear phone” · “Clear age” · “Clear BP” (then say it again)', '“Send” (to the doctor) · “Read back” · “Discard”', 'Say several things at once, then “send”']
-    : ['Say the whole prescription, then “save”', '“Save” · “Send to nurse”', '“Same as last time”', '“Diagnosis viral fever” · “BP 120 by 80”', '“Amoxicillin for 5 days”', '“Change Paracetamol to 500 mg”', '“Add Cetirizine 10 mg at night for 5 days”', '“Remove Cetirizine”', '“Clear” (the last medicine) · “Clear advice”', '“Yes” (keep a flagged medicine)', '“Use suggested dose” (child dose)', '“Note: recheck BP next visit”', '“Review in 1 week”', '“Read back” · “Discard”'];
+    : ['Say the whole prescription, then “save”', '“Save” · “Send to nurse”', '“Same as last time”', '“Diagnosis viral fever” · “BP 120 by 80”', '“Amoxicillin for 5 days”', '“Change Paracetamol to 500 mg”', '“Add Cetirizine 10 mg at night for 5 days”', '“Remove Cetirizine”', '“Clear” (the last medicine) · “Clear advice”', '“Yes” (keep a flagged medicine)', '“Use suggested dose” (child dose)', '“Note: recheck BP next visit”', '“Advice: drink plenty of water” (or say “Advice”, then the words)', '“Review in 1 week”', '“Read back” · “Discard”'];
   $('#view-review').innerHTML = `
     <div class="review-head">
       <div>${head}</div>
@@ -1864,7 +1884,7 @@ function listenForCommand({ manual = false } = {}) {
       stopAfter(state.command.manual ? 15000 : 10000);
     },
     onInterim: (t) => { state.command.interim = t || ''; if (t) { show(); stopAfter(3500); } },
-    onFinal: (t) => { state.command.heard = `${state.command.heard} ${t}`.trim(); state.command.interim = ''; show(); stopAfter(3000); },
+    onFinal: (t) => { state.command.heard = `${state.command.heard} ${t}`.trim(); state.command.interim = ''; show(); stopAfter(afterPhraseMs()); },
     onEnd: () => {
       clearTimeout(silence);
       // Stopped (Escape, read-back, another screen) or replaced by a newer listener: nothing to act on.
@@ -1994,7 +2014,11 @@ function handleCommand(text, { quiet = false, cmd: given } = {}) {
     case 'confirm': confirmDraft(true, { print: Boolean(cmd.print) }); return '';
     case 'advice': {
       // Keep the doctor's own words, in their language, for the patient.
-      const own = text.replace(/^\s*(?:(?:give|add)\s+)?(?:advice|advise[sd]?|salaha|salah|suggestion|सलाह|సలహా)\s*(?:is|that|:|-)?\s*/i, '').trim() || cmd.text;
+      const own = adviceWords(text) || cmd.text;
+      if (!own) { // "Advice" alone, then a pause: the Advice microphone takes the words that follow
+        fieldDictation('advice', $('[data-mic="advice"]'));
+        return quiet ? null : '';
+      }
       d.advice.push(own.charAt(0).toUpperCase() + own.slice(1));
       reply = `Advice: ${own}`;
       break;
@@ -2554,10 +2578,24 @@ const FLOW_HELP = 'Wispr Flow on: click in the box, press your Flow shortcut (ho
 
 // Server speech (server-speech.js): record here, the clinic's server transcribes with the Wispr Flow API or
 // its own open-source model (EkaCare's Parrotlet, IndicConformer, Whisper…). Shown only when one is set up.
-const SERVER_SPEECH = { 'wispr-flow': 'the Wispr Flow API', 'open-model': "the clinic's own model" };
+const SERVER_SPEECH = { 'wispr-flow': 'the Wispr Flow API', sarvam: 'Sarvam', 'open-model': "the clinic's own model" };
+// Listening everywhere through server speech: on by default with Sarvam (made for Indian languages), a choice
+// in Settings for the other engines. "listenWith": 'server' | 'browser' (unset = the default). A clinic that
+// turned cloud speech off keeps audio off cloud services: Sarvam only if they tick it themselves.
+const listenWithServer = () => Boolean(SERVER_SPEECH[state.config.serverSpeech])
+  && (state.settings.listenWith || (state.config.serverSpeech === 'sarvam' && state.settings.allowCloudSpeech !== false ? 'server' : 'browser')) === 'server';
+function applyListenEngine() {
+  setServerRecognition(listenWithServer() ? serverRecognition((audio, lang) => transcribeAudio(audio, lang)) : null);
+}
+// How long a command or 🎙 field waits after a phrase for more words. Server speech already cut the phrase at
+// a pause (and took a moment to answer), so it waits less than the browser's live words need.
+const afterPhraseMs = () => (serverListening() ? 1500 : 3000);
+const serverDictatedKey = () => (state.config.serverSpeech === 'wispr-flow' ? 'wispr-flow-api' : state.config.serverSpeech === 'sarvam' ? 'sarvam' : 'open-model');
+
 const DICTATED_WITH = {
   'wispr-flow': 'Wispr Flow + ClinVox',
   'wispr-flow-api': 'the Wispr Flow API + ClinVox',
+  sarvam: 'Sarvam speech + ClinVox',
   'open-model': "the clinic's own speech model + ClinVox",
 };
 
@@ -2577,7 +2615,7 @@ async function toggleServerRecording(btn) {
       const { text, ended } = stripEndPhrase(`${ta.value.trim()} ${out.text || ''}`.trim());
       ta.value = text;
       state.transcript = text;
-      state.serverDictated = state.config.serverSpeech === 'wispr-flow' ? 'wispr-flow-api' : 'open-model';
+      state.serverDictated = serverDictatedKey();
       if (ended && text.trim()) runExtraction();
     } catch (err) {
       toast(err?.message || 'Server speech failed: use the mic or Wispr Flow.', 'warn');
@@ -2956,6 +2994,7 @@ function openSettings() {
       <label class="tick"><input type="checkbox" name="autoReadBack" ${s.autoReadBack ? 'checked' : ''}> Read the record back automatically</label>
       <label class="tick"><input type="checkbox" name="listenAfterReadBack" ${s.listenAfterReadBack ? 'checked' : ''}> Listen for “Confirm” after the read-back</label>
       <label class="tick"><input type="checkbox" name="allowCloudSpeech" ${s.allowCloudSpeech ? 'checked' : ''}> Use the browser's cloud speech service when on-device speech is not available</label>
+      ${SERVER_SPEECH[c.serverSpeech] ? `<label class="tick tick-wrap"><input type="checkbox" name="listenWithServer" ${listenWithServer() ? 'checked' : ''}> Listen with ${esc(SERVER_SPEECH[c.serverSpeech])}: intake, consultation, review commands and the 🎙 buttons (each phrase goes through this ClinVox server; the wake word “ClinVox” stays on the browser's speech)</label>` : ''}
       <label class="tick tick-wrap"><input type="checkbox" name="handsFree" ${s.handsFree ? 'checked' : ''}> Hands-free mode: “ClinVox, next patient” (doctor) or “ClinVox, new patient” (nurse) starts a dictation, “done” finishes it</label>
       <fieldset class="settings-group">
         <legend>📢 Calling tokens and the talking prescription</legend>
@@ -2968,7 +3007,7 @@ function openSettings() {
         <label class="f">Address for the prescription QR code<input name="publicUrl" value="${esc(s.publicUrl || '')}" placeholder="${esc(location.origin)}"></label>
         <p class="muted small">Phones open the talking prescription at this address. Use the clinic's network or internet address (not localhost), e.g. http://192.168.1.20:3000.</p>
       </fieldset>
-      <p class="muted small">Speech now: ${{ local: 'on-device, audio never leaves this computer', cloud: 'browser cloud service', off: 'off (type or Wispr Flow)' }[speechMode()]}. Turn the option off to guarantee audio is never sent to a cloud service.</p>
+      <p class="muted small">Speech now: ${{ server: `${esc(SERVER_SPEECH[c.serverSpeech] || 'server speech')} through this ClinVox server`, local: 'on-device, audio never leaves this computer', cloud: 'browser cloud service', off: 'off (type or Wispr Flow)' }[speechMode()]}. Turn ${SERVER_SPEECH[c.serverSpeech] ? 'both options' : 'the option'} off to guarantee audio is never sent to a cloud service.</p>
       <p class="muted small">🖨 Printing uses this computer's printer (A5 prescription). To print with no dialog after “save and print”, start Chrome with <code>--kiosk-printing</code>: it then prints straight to the default printer.</p>
       <div class="ai-box ${c.llmEnabled ? 'on' : ''}">
         <strong>AI extraction: ${c.llmEnabled ? `on (${esc(c.model)} via ${esc(c.provider)})` : 'key not set'}</strong>
@@ -2997,9 +3036,11 @@ function openSettings() {
       callTokens: { on: true, off: false }[fd.get('callTokens')] ?? null,
       announceLangs: fd.getAll('announceLangs').map(String),
       publicUrl: String(fd.get('publicUrl') || '').trim().replace(/\/+$/, ''),
+      ...(SERVER_SPEECH[c.serverSpeech] ? { listenWith: fd.get('listenWithServer') === 'on' ? 'server' : 'browser' } : {}),
     };
     state.language = state.settings.language;
     saveSettings(state.settings);
+    applyListenEngine();
     renderBadges();
     refreshSpeechStatus();
     stopWake(); // the language or speech service may have changed: the wake listener restarts with them
@@ -3051,6 +3092,7 @@ async function init() {
   } catch { /* served as static files: no AI, on-device parser only */ }
   // The clinic store needs the ClinVox server; opened as plain files, this device keeps its own records.
   if (!state.config.clinicStore) useLocalStore();
+  applyListenEngine();
   await refreshClinic({ quiet: false });
   try {
     const moved = await migrateLocalVisits();

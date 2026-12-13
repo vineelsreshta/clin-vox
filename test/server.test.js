@@ -112,6 +112,21 @@ test('AI proxy is locked to this app: origin, content type, size, rate limit', a
   assert.deepEqual(statuses, [200, 200, 200, 429], 'rate limited after 6 requests a minute');
 });
 
+test('server speech has its own rate budget, apart from AI extraction', async () => {
+  const provider = await fakeProvider(() => aiReply({ patient: { name: 'A' } }));
+  const asr = await fakeProvider(() => ({ status: 200, json: { text: 'paracetamol 650' } }));
+  const base = await startServer({ LLM_API_KEY: 'k', LLM_BASE_URL: provider.url, EXTRACT_RATE_LIMIT: '2', ASR_URL: asr.url, SPEECH_RATE_LIMIT: '4' });
+  const speak = () => fetch(`${base}/api/transcribe`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: base }, body: JSON.stringify({ audio: 'UklGRg==', lang: 'en-IN' }) }).then((r) => r.status);
+  const statuses = [];
+  for (let i = 0; i < 3; i++) statuses.push(await speak());
+  // Listening sends a request per phrase: those do not use up the AI budget...
+  for (let i = 0; i < 2; i++) statuses.push((await post(base, { transcript: 'Patient A' }, { Origin: base })).status);
+  // ...and the AI calls do not use up the speech budget.
+  statuses.push(await speak(), await speak());
+  assert.deepEqual(statuses, [200, 200, 200, 200, 200, 200, 429], 'speech: 4 a minute here, AI: 2, counted apart');
+  assert.equal(asr.calls.length, 4);
+});
+
 test('AI failures: no retry on a wrong key, one retry when JSON mode is unsupported', async () => {
   const denied = await fakeProvider(() => ({ status: 401, json: { error: 'bad key' } }));
   const base1 = await startServer({ LLM_API_KEY: 'wrong', LLM_BASE_URL: denied.url });

@@ -18,6 +18,10 @@ services:
       EXTRACT_RATE_LIMIT: "${EXTRACT_RATE_LIMIT:-30}"
       # Recommended when nurses and doctors use other devices on the clinic network:
       CLINIC_PIN: "${CLINIC_PIN:-}"
+      # Optional server speech (see .env.example): one of these turns on "Record with …".
+      WISPR_FLOW_API_KEY: "${WISPR_FLOW_API_KEY:-}"
+      SARVAM_API_KEY: "${SARVAM_API_KEY:-}"
+      ASR_URL: "${ASR_URL:-}"
       # Optional HTTPS (needed for the microphone on other devices). Put cert.pem and key.pem in ./certs
       # and uncomment the two lines below and the certs volume.
       # TLS_CERT: /app/certs/cert.pem
